@@ -1,0 +1,76 @@
+[package]
+name = "omnicontext"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+# MSRV of the default feature set. The optional `pq` feature pulls ml-kem/ml-dsa,
+# which require Rust 1.89; the dev-only MCP example (rmcp) requires Rust 1.88.
+rust-version = "1.80"
+authors = ["OmniContext contributors"]
+repository = "https://github.com/mchael158/omnicontext"
+homepage = "https://github.com/mchael158/omnicontext"
+description = "Cooperative execution scopes with cancellation, deadlines, budgets, and AES-256-GCM envelopes"
+readme = "README.md"
+keywords = ["context", "cancellation", "deadline", "budget", "encryption"]
+categories = ["asynchronous", "cryptography"]
+
+[package.metadata.docs.rs]
+# Document the PQ providers too, with "Available on crate feature pq only" badges.
+features = ["pq"]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
+
+[features]
+default = []
+# Post-quantum providers backed by RustCrypto's ml-kem (FIPS 203), ml-dsa (FIPS 204)
+# and slh-dsa (FIPS 205). Raises the MSRV to 1.89 when enabled.
+pq = ["dep:ml-kem", "dep:ml-dsa", "dep:slh-dsa"]
+
+[dependencies]
+aes-gcm = "0.10"
+getrandom = "0.2"
+thiserror = "2"
+zeroize = "1"
+ml-kem = { version = "0.3.8", optional = true, default-features = false, features = ["alloc", "getrandom", "zeroize"] }
+ml-dsa = { version = "0.1.3", optional = true, default-features = false, features = ["alloc", "getrandom", "zeroize"] }
+# Default features are required: slh-dsa 0.2.0 does not build without `pkcs8/alloc`.
+slh-dsa = { version = "0.2.0", optional = true, features = ["zeroize"] }
+
+[dev-dependencies]
+# Self-reference so tests, examples and clippy --all-targets exercise the `pq` feature
+# while the default library build stays dependency-light.
+omnicontext = { path = ".", features = ["pq"] }
+pollster = "0.4"
+shake = "0.1"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+rmcp = { version = "3.13", default-features = false, features = ["server", "client", "transport-async-rw"] }
+
+# The examples and the MCP integration test use the PQ providers. In this repository
+# the self dev-dependency above turns `pq` on; in the published package (where that
+# dev-dependency is stripped) they are skipped unless `--features pq` is passed.
+[[example]]
+name = "basic"
+path = "examples/basic.rs"
+required-features = ["pq"]
+
+[[example]]
+name = "mcp_server"
+path = "examples/mcp_server/main.rs"
+required-features = ["pq"]
+
+[[test]]
+name = "mcp_server"
+path = "tests/mcp_server.rs"
+required-features = ["pq"]
+
+# Hash-based SLH-DSA signing is very slow unoptimized. Optimize dependencies (not this
+# crate) even in dev/test builds; this only affects builds of this repository, not
+# crates that depend on omnicontext.
+[profile.dev.package."*"]
+opt-level = 3
+# slh-dsa's generic code is monomorphized inside this crate, so optimize it as well.
+[profile.dev.package.omnicontext]
+opt-level = 3
