@@ -10,20 +10,13 @@ use rmcp::ErrorData;
 use serde_json::{json, Value};
 
 use server::{
-    ClientError, DemoClient, RunningServer, ServerSettings, TokenStore, ADMIN_TOOL, CONTEXT_FAILED,
-    ECHO_TOOL, FORBIDDEN, SCOPE_ECHO,
+    ClientError, DemoClient, RunningServer, ServerSettings, ADMIN_TOOL, CONTEXT_FAILED, ECHO_TOOL,
+    FORBIDDEN, SCOPE_ECHO,
 };
 
-const ALICE: &str = "alice-token";
-const BOB: &str = "bob-token-without-scopes";
-
 async fn start(echo_limits: ToolLimits) -> RunningServer {
-    let mut tokens = TokenStore::default();
-    tokens.insert(ALICE, "alice", [SCOPE_ECHO]);
-    tokens.insert(BOB, "bob", []);
     server::start(
         ServerSettings {
-            tokens,
             echo_limits,
             admin_limits: ToolLimits::default(),
         },
@@ -31,6 +24,15 @@ async fn start(echo_limits: ToolLimits) -> RunningServer {
     )
     .await
     .expect("server should start")
+}
+
+async fn connect(server: &RunningServer, subject: &str, scopes: &[&str]) -> DemoClient {
+    let credential = server
+        .issue(subject, scopes.iter().copied())
+        .expect("issue client certificate");
+    DemoClient::connect(server.addr, &credential, &server.tls_certificate)
+        .await
+        .expect("connect")
 }
 
 fn limits() -> ToolLimits {
@@ -64,9 +66,7 @@ fn kind(error: &ErrorData) -> &str {
 #[tokio::test]
 async fn authorized_call_returns_a_sealed_result_bound_to_the_transport_identity() {
     let server = start(limits()).await;
-    let client = DemoClient::connect(server.addr, ALICE, "alice")
-        .await
-        .expect("connect");
+    let client = connect(&server, "alice", &[SCOPE_ECHO]).await;
 
     let sealed = client
         .call_sealed(
@@ -96,10 +96,10 @@ async fn authorized_call_returns_a_sealed_result_bound_to_the_transport_identity
 #[tokio::test]
 async fn sealed_result_does_not_open_under_another_subjects_associated_data() {
     let server = start(limits()).await;
-    // Claims to be "mallory" locally, but the server binds the result to "alice".
-    let client = DemoClient::connect(server.addr, ALICE, "mallory")
+    // Claims to be "mallory" locally, but the server binds the result to the certificate subject.
+    let client = connect(&server, "alice", &[SCOPE_ECHO])
         .await
-        .expect("connect");
+        .expect_subject("mallory");
     let result = client.call(ECHO_TOOL, json!({ "text": "x" })).await;
     assert!(matches!(
         result,
@@ -110,10 +110,12 @@ async fn sealed_result_does_not_open_under_another_subjects_associated_data() {
 }
 
 #[tokio::test]
-async fn unknown_token_is_refused_at_the_transport_edge() {
+async fn client_certificate_from_another_ca_is_refused() {
     let server = start(limits()).await;
-    let result = DemoClient::connect(server.addr, "forged-token", "alice").await;
-    assert!(matches!(result, Err(ClientError::Unauthorized)));
+    let other = start(limits()).await;
+    let forged = other.issue("alice", [SCOPE_ECHO]).expect("other authority");
+    let result = DemoClient::connect(server.addr, &forged, &server.tls_certificate).await;
+    assert!(matches!(result, Err(ClientError::Tls(_))));
     assert_eq!(server.stats.rejected_handshakes.load(Ordering::SeqCst), 1);
     assert_eq!(handler_runs(&server), 0);
     server.shutdown();
@@ -122,15 +124,11 @@ async fn unknown_token_is_refused_at_the_transport_edge() {
 #[tokio::test]
 async fn missing_scope_fails_before_the_handler_runs() {
     let server = start(limits()).await;
-    let alice = DemoClient::connect(server.addr, ALICE, "alice")
-        .await
-        .expect("connect");
+    let alice = connect(&server, "alice", &[SCOPE_ECHO]).await;
     let error = expect_mcp(alice.call(ADMIN_TOOL, json!({})).await);
     assert_eq!(error.code, FORBIDDEN);
 
-    let bob = DemoClient::connect(server.addr, BOB, "bob")
-        .await
-        .expect("connect");
+    let bob = connect(&server, "bob", &[]).await;
     let error = expect_mcp(bob.call(ECHO_TOOL, json!({ "text": "hi" })).await);
     assert_eq!(error.code, FORBIDDEN);
 
@@ -147,9 +145,7 @@ async fn zero_operation_budget_fails_with_budget_exceeded_before_the_handler() {
         ..limits()
     })
     .await;
-    let client = DemoClient::connect(server.addr, ALICE, "alice")
-        .await
-        .expect("connect");
+    let client = connect(&server, "alice", &[SCOPE_ECHO]).await;
     let error = expect_mcp(client.call(ECHO_TOOL, json!({ "text": "hi" })).await);
     assert_eq!(error.code, CONTEXT_FAILED);
     assert_eq!(kind(&error), "budget_exceeded");
@@ -166,9 +162,7 @@ async fn exhausted_budgets_fail_with_budget_exceeded() {
         ..limits()
     })
     .await;
-    let client = DemoClient::connect(server.addr, ALICE, "alice")
-        .await
-        .expect("connect");
+    let client = connect(&server, "alice", &[SCOPE_ECHO]).await;
 
     // 1 operation for the invocation + 5 work units > 3.
     let error = expect_mcp(
@@ -201,9 +195,7 @@ async fn timeout_fails_with_deadline_exceeded() {
         ..limits()
     })
     .await;
-    let client = DemoClient::connect(server.addr, ALICE, "alice")
-        .await
-        .expect("connect");
+    let client = connect(&server, "alice", &[SCOPE_ECHO]).await;
     let started = std::time::Instant::now();
     let error = expect_mcp(
         client
@@ -222,9 +214,7 @@ async fn timeout_fails_with_deadline_exceeded() {
 #[tokio::test]
 async fn cancelling_the_parent_context_cancels_the_invocation() {
     let server = start(limits()).await;
-    let client = DemoClient::connect(server.addr, ALICE, "alice")
-        .await
-        .expect("connect");
+    let client = connect(&server, "alice", &[SCOPE_ECHO]).await;
     let root = server.root.clone();
     let (result, ()) = tokio::join!(
         client.call(
@@ -246,9 +236,7 @@ async fn cancelling_the_parent_context_cancels_the_invocation() {
 #[tokio::test]
 async fn handler_error_is_a_tool_result_with_is_error() {
     let server = start(limits()).await;
-    let client = DemoClient::connect(server.addr, ALICE, "alice")
-        .await
-        .expect("connect");
+    let client = connect(&server, "alice", &[SCOPE_ECHO]).await;
     let result = client.call(ECHO_TOOL, json!({ "text": "" })).await;
     assert!(
         matches!(result, Err(ClientError::ToolFailed(ref message)) if message.contains("empty"))
@@ -258,6 +246,16 @@ async fn handler_error_is_a_tool_result_with_is_error() {
     let error = expect_mcp(client.call(ECHO_TOOL, json!({ "work_units": 1 })).await);
     assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
     client.close().await;
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn client_rejects_a_certificate_it_did_not_pin() {
+    let server = start(limits()).await;
+    let other = server::untrusted_certificate_der().expect("certificate");
+    let credential = server.issue("alice", [SCOPE_ECHO]).expect("issue");
+    let result = DemoClient::connect(server.addr, &credential, &other).await;
+    assert!(matches!(result, Err(ClientError::Tls(_))));
     server.shutdown();
 }
 
