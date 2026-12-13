@@ -13,9 +13,7 @@ use std::time::Duration;
 use omnicontext::{mcp::ToolLimits, Context};
 use serde_json::json;
 
-use server::{
-    ClientError, DemoClient, ServerSettings, TokenStore, ADMIN_TOOL, ECHO_TOOL, SCOPE_ECHO,
-};
+use server::{ClientError, DemoClient, ServerSettings, ADMIN_TOOL, ECHO_TOOL, SCOPE_ECHO};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -23,10 +21,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .baggage("service", "omnicontext-mcp-demo")
         .build();
 
-    let mut tokens = TokenStore::default();
-    tokens.insert("demo-alice-token", "alice", [SCOPE_ECHO]);
     let settings = ServerSettings {
-        tokens,
         echo_limits: ToolLimits {
             timeout: Duration::from_secs(2),
             operations: 16,
@@ -37,7 +32,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let server = server::start(settings, root).await?;
     println!("server: listening on {}", server.addr);
 
-    let client = DemoClient::connect(server.addr, "demo-alice-token", "alice").await?;
+    let alice = server.issue("alice", [SCOPE_ECHO])?;
+    let client = DemoClient::connect(server.addr, &alice, &server.tls_certificate).await?;
     println!(
         "client: authenticated as alice; tools = {:?}",
         client.tool_names().await?
@@ -70,13 +66,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         other => return Err(format!("missing scope was not enforced: {other:?}").into()),
     }
 
-    match DemoClient::connect(server.addr, "stolen-token", "alice").await {
-        Err(ClientError::Unauthorized) => {
-            println!("client: bad token refused at the transport edge")
+    let intruder = server::start(
+        ServerSettings {
+            echo_limits: ToolLimits::default(),
+            admin_limits: ToolLimits::default(),
+        },
+        Context::builder().build(),
+    )
+    .await?;
+    let forged = intruder.issue("alice", [SCOPE_ECHO])?;
+    match DemoClient::connect(server.addr, &forged, &server.tls_certificate).await {
+        Err(ClientError::Tls(_)) => {
+            println!("client: certificate from another CA refused during TLS")
         }
         Err(other) => return Err(other.into()),
-        Ok(_) => return Err("bad token was accepted".into()),
+        Ok(_) => return Err("foreign client certificate was accepted".into()),
     }
+    intruder.shutdown();
 
     client.close().await;
     let stats = server.stats.clone();

@@ -2,21 +2,24 @@
 //!
 //! Wire layout of one TCP connection:
 //!
-//! 1. Transport edge, before any MCP byte: the client sends one line
-//!    `OMNI-AUTH/1 <bearer-token> <ml-kem-768-public-key-hex>`. The server checks the
-//!    token against its [`TokenStore`]. On failure it answers `ERR unauthorized` and
-//!    closes. On success it encapsulates to the client's ML-KEM-768 key and answers
-//!    `OK <ciphertext-hex>`; both sides now hold a 32-byte session key.
-//! 2. The rest of the stream is handed to the official `rmcp` SDK (newline-delimited
-//!    JSON-RPC). The [`AuthenticatedPrincipal`] is bound to the connection from step 1
-//!    and is never read from tool arguments.
-//! 3. Each `tools/call` runs `require_scope`, then `omnicontext::mcp::run_tool`, and
-//!    returns the result sealed with AES-256-GCM under the session key.
+//! 1. TLS 1.3 with rustls. Both sides offer only the hybrid `X25519MLKEM768` group
+//!    and abort otherwise. The client accepts only the server certificate minted for
+//!    this process. The server requires a client certificate signed by this process's
+//!    CA and previously issued for a subject and scopes.
+//! 2. The server writes one confirmation byte. TLS 1.3 finishes on the client before
+//!    the server has verified the client certificate, so this byte is how the client
+//!    learns that verification succeeded. A rejected certificate surfaces as a TLS
+//!    alert or a closed stream on that read.
+//! 3. The AES-256-GCM key for tool results is exported from that TLS session
+//!    (RFC 5705). It is not a second key exchange.
+//! 4. The rest of the stream is handed to the official `rmcp` SDK (newline-delimited
+//!    JSON-RPC). The [`AuthenticatedPrincipal`] comes from the client certificate,
+//!    never from tool arguments.
+//! 5. Each `tools/call` runs `require_scope`, then `omnicontext::mcp::run_tool`, and
+//!    returns the result sealed under the exported session key.
 //!
-//! This handshake is a demo, not a reviewed protocol: the token travels in clear text
-//! over loopback TCP, and ML-KEM by itself does not authenticate the server. In
-//! production, run MCP over TLS (with a hybrid X25519MLKEM768 group when post-quantum
-//! protection is required) and authenticate the client with mTLS or OAuth.
+//! The TLS stack is rustls with the aws-lc-rs provider, configured through
+//! `omnicontext::tls`. This example does not invent a key-exchange combiner.
 
 // This file is compiled into two crates (the example and its integration test);
 // each uses a different subset of it.
@@ -32,11 +35,16 @@ use std::{
     time::Duration,
 };
 
-use omnicontext::{
-    crypto::{
-        AeadKey, CryptoError, EncryptedEnvelope, MlKem768Provider, PqKeyEncapsulation, ReplayGuard,
+use omnicontext::tls::{
+    self,
+    rustls::{
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
+        CommonState, RootCertStore,
     },
-    mcp::{self, AuthenticatedPrincipal, ToolContext, ToolError, ToolLimits},
+};
+use omnicontext::{
+    crypto::{AeadKey, CryptoError, EncryptedEnvelope, ReplayGuard},
+    mcp::{self, AuthenticatedPrincipal, ToolContext, ToolError, ToolLimits, TransportAuth},
     BudgetLimits, Context, ContextError, Resource,
 };
 use rmcp::{
@@ -49,11 +57,13 @@ use rmcp::{
     ErrorData, RoleClient, RoleServer, ServerHandler, ServiceError, ServiceExt,
 };
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     task::JoinHandle,
 };
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 /// Tool that echoes text back, sealed for the caller. Requires [`SCOPE_ECHO`].
 pub const ECHO_TOOL: &str = "sealed_echo";
@@ -69,9 +79,133 @@ pub const FORBIDDEN: ErrorCode = ErrorCode(-32001);
 /// JSON-RPC error code: the invocation context was cancelled, expired, or ran out of budget.
 pub const CONTEXT_FAILED: ErrorCode = ErrorCode(-32010);
 
-const HANDSHAKE_PREFIX: &str = "OMNI-AUTH/1";
-const HANDSHAKE_LINE_LIMIT: u64 = 8 * 1024;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const TLS_HOST: &str = "localhost";
+const EXPORTER_LABEL: &[u8] = b"omnicontext tool-result v1";
+/// Sent only after rustls and the issuance directory have accepted the client certificate.
+const CLIENT_AUTH_ACK: u8 = 0x01;
+
+struct IssuedIdentity {
+    subject: String,
+    scopes: Vec<String>,
+}
+
+struct Directory {
+    ca_cert: rcgen::Certificate,
+    ca_key: rcgen::KeyPair,
+    issued: std::sync::Mutex<HashMap<Vec<u8>, IssuedIdentity>>,
+}
+
+/// Client certificate and key issued by one server process.
+pub struct ClientCredential {
+    /// End-entity certificate, DER.
+    pub certificate: Vec<u8>,
+    /// PKCS#8 private key, DER.
+    pub private_key: Vec<u8>,
+    /// Subject bound into this certificate at issuance.
+    pub subject: String,
+}
+
+struct LocalTls {
+    acceptor: TlsAcceptor,
+    certificate: CertificateDer<'static>,
+    directory: Arc<Directory>,
+}
+
+fn local_tls() -> io::Result<LocalTls> {
+    let ca_key = rcgen::KeyPair::generate().map_err(io_other)?;
+    let mut ca_params =
+        rcgen::CertificateParams::new(vec!["OmniContext Local CA".into()]).map_err(io_other)?;
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_cert = ca_params.self_signed(&ca_key).map_err(io_other)?;
+
+    let server_key = rcgen::KeyPair::generate().map_err(io_other)?;
+    let mut server_params =
+        rcgen::CertificateParams::new(vec![TLS_HOST.to_owned()]).map_err(io_other)?;
+    server_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let server_cert = server_params
+        .signed_by(&server_key, &ca_cert, &ca_key)
+        .map_err(io_other)?;
+    let certificate = server_cert.der().clone();
+
+    let mut roots = RootCertStore::empty();
+    roots.add(ca_cert.der().clone()).map_err(io_other)?;
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der()));
+    let config = tls::server_config(vec![certificate.clone()], key, roots).map_err(io_other)?;
+    Ok(LocalTls {
+        acceptor: TlsAcceptor::from(Arc::new(config)),
+        certificate,
+        directory: Arc::new(Directory {
+            ca_cert,
+            ca_key,
+            issued: std::sync::Mutex::new(HashMap::new()),
+        }),
+    })
+}
+
+impl Directory {
+    fn issue(
+        &self,
+        subject: &str,
+        scopes: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> io::Result<ClientCredential> {
+        if subject.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "subject is empty",
+            ));
+        }
+        let scopes: Vec<String> = scopes
+            .into_iter()
+            .map(|scope| scope.as_ref().to_owned())
+            .collect();
+        let key = rcgen::KeyPair::generate().map_err(io_other)?;
+        let mut params =
+            rcgen::CertificateParams::new(vec![subject.to_owned()]).map_err(io_other)?;
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let cert = params
+            .signed_by(&key, &self.ca_cert, &self.ca_key)
+            .map_err(io_other)?;
+        let der = cert.der().to_vec();
+        self.issued
+            .lock()
+            .map_err(|_| io::Error::other("client directory lock poisoned"))?
+            .insert(
+                der.clone(),
+                IssuedIdentity {
+                    subject: subject.to_owned(),
+                    scopes,
+                },
+            );
+        Ok(ClientCredential {
+            certificate: der,
+            private_key: key.serialize_der(),
+            subject: subject.to_owned(),
+        })
+    }
+
+    fn principal(&self, state: &CommonState) -> Result<AuthenticatedPrincipal, tls::TlsError> {
+        let auth = TransportAuth::new(|presented: &[u8]| {
+            let issued = self
+                .issued
+                .lock()
+                .map_err(|_| omnicontext::mcp::AuthenticationError::Rejected)?;
+            issued
+                .get(presented)
+                .map(|identity| (identity.subject.clone(), identity.scopes.clone()))
+                .ok_or(omnicontext::mcp::AuthenticationError::Rejected)
+        });
+        tls::authenticate_peer(&auth, state)
+    }
+}
+
+/// DER of a certificate this process will not present. Used to prove the client pins.
+pub fn untrusted_certificate_der() -> io::Result<Vec<u8>> {
+    Ok(local_tls()?.certificate.as_ref().to_vec())
+}
+
+fn io_other(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(error.to_string())
+}
 
 /// Associated data binding a sealed result to its subject and tool.
 pub fn result_aad(subject: &str, tool: &str) -> String {
@@ -81,49 +215,6 @@ pub fn result_aad(subject: &str, tool: &str) -> String {
 // ---------------------------------------------------------------------------
 // Transport-edge authentication
 // ---------------------------------------------------------------------------
-
-/// Bearer tokens accepted at the transport edge, each bound to a subject and scopes.
-#[derive(Default)]
-pub struct TokenStore {
-    entries: Vec<(Vec<u8>, String, Vec<String>)>,
-}
-
-impl TokenStore {
-    /// Registers a token for `subject` with `scopes`.
-    pub fn insert<'a>(
-        &mut self,
-        token: &str,
-        subject: &str,
-        scopes: impl IntoIterator<Item = &'a str>,
-    ) {
-        self.entries.push((
-            token.as_bytes().to_vec(),
-            subject.to_owned(),
-            scopes.into_iter().map(str::to_owned).collect(),
-        ));
-    }
-
-    /// Returns the principal for a presented token. The only place a principal is built.
-    fn authenticate(&self, presented: &[u8]) -> Option<AuthenticatedPrincipal> {
-        // Compare against every entry without early exit (lengths may still leak).
-        let mut found = None;
-        for (token, subject, scopes) in &self.entries {
-            if constant_time_eq(token, presented) {
-                found = Some(AuthenticatedPrincipal::new(subject.clone(), scopes.clone()));
-            }
-        }
-        found
-    }
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .fold(0u8, |acc, (l, r)| acc | (l ^ r))
-            == 0
-}
 
 fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -139,29 +230,12 @@ fn from_hex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-async fn read_line_limited<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<String> {
-    let mut line = String::new();
-    reader
-        .take(HANDSHAKE_LINE_LIMIT)
-        .read_line(&mut line)
-        .await?;
-    if !line.ends_with('\n') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "handshake line missing or too long",
-        ));
-    }
-    Ok(line.trim_end().to_owned())
-}
-
 // ---------------------------------------------------------------------------
 // Server
 // ---------------------------------------------------------------------------
 
-/// Per-tool limits and the accepted tokens.
+/// Per-tool limits.
 pub struct ServerSettings {
-    /// Accepted bearer tokens.
-    pub tokens: TokenStore,
     /// Limits for each [`ECHO_TOOL`] invocation.
     pub echo_limits: ToolLimits,
     /// Limits for each [`ADMIN_TOOL`] invocation.
@@ -185,10 +259,24 @@ pub struct RunningServer {
     pub root: Context,
     /// Shared counters.
     pub stats: Arc<Stats>,
+    /// DER encoding of the certificate this process presents. Clients must pin it.
+    pub tls_certificate: Vec<u8>,
+    directory: Arc<Directory>,
     accept: JoinHandle<()>,
 }
 
 impl RunningServer {
+    /// Issues a client certificate for `subject` and `scopes`.
+    ///
+    /// Only a certificate returned from this server is accepted on its listener.
+    pub fn issue(
+        &self,
+        subject: &str,
+        scopes: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> io::Result<ClientCredential> {
+        self.directory.issue(subject, scopes)
+    }
+
     /// Cancels every in-flight invocation and stops accepting connections.
     pub fn shutdown(self) {
         self.root.cancel();
@@ -200,6 +288,11 @@ impl RunningServer {
 pub async fn start(settings: ServerSettings, root: Context) -> io::Result<RunningServer> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
+    let tls = local_tls()?;
+    let tls_certificate = tls.certificate.as_ref().to_vec();
+    let acceptor = tls.acceptor;
+    let directory = tls.directory;
+    let accept_directory = Arc::clone(&directory);
     let stats = Arc::new(Stats::default());
     let settings = Arc::new(settings);
     let accept = {
@@ -219,6 +312,8 @@ pub async fn start(settings: ServerSettings, root: Context) -> io::Result<Runnin
                     settings: settings.clone(),
                     root: root.clone(),
                     stats: stats.clone(),
+                    tls: acceptor.clone(),
+                    directory: Arc::clone(&accept_directory),
                 };
                 tokio::spawn(connection.run(stream));
             }
@@ -228,6 +323,8 @@ pub async fn start(settings: ServerSettings, root: Context) -> io::Result<Runnin
         addr,
         root,
         stats,
+        tls_certificate,
+        directory,
         accept,
     })
 }
@@ -236,23 +333,14 @@ struct Connection {
     settings: Arc<ServerSettings>,
     root: Context,
     stats: Arc<Stats>,
+    tls: TlsAcceptor,
+    directory: Arc<Directory>,
 }
 
 impl Connection {
     async fn run(self, stream: TcpStream) {
-        let (read, mut write) = stream.into_split();
-        let mut reader = BufReader::new(read);
-        let established =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, self.handshake(&mut reader, &mut write)).await;
-        let (principal, session) = match established {
-            Ok(Ok(established)) => established,
-            Ok(Err(reason)) => {
-                self.stats
-                    .rejected_handshakes
-                    .fetch_add(1, Ordering::Relaxed);
-                let _ = write.write_all(format!("ERR {reason}\n").as_bytes()).await;
-                return;
-            }
+        let mut tls = match self.tls.accept(stream).await {
+            Ok(tls) => tls,
             Err(_) => {
                 self.stats
                     .rejected_handshakes
@@ -260,6 +348,29 @@ impl Connection {
                 return;
             }
         };
+        let established = {
+            let connection = tls.get_ref().1;
+            tls::require_hybrid(connection).and_then(|()| {
+                Ok((
+                    self.directory.principal(connection)?,
+                    tls::export_session_key(connection, EXPORTER_LABEL, Some(b"v1"))?,
+                ))
+            })
+        };
+        let Ok((principal, session)) = established else {
+            self.stats
+                .rejected_handshakes
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if tls.write_all(&[CLIENT_AUTH_ACK]).await.is_err() || tls.flush().await.is_err() {
+            self.stats
+                .rejected_handshakes
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let (read, write) = tokio::io::split(tls);
+        let reader = BufReader::new(read);
         // One context per connection: closing the connection or cancelling the server
         // root cancels every invocation running on it.
         let Ok(connection_context) = self.root.child(None, BudgetLimits::default()) else {
@@ -276,40 +387,6 @@ impl Connection {
             let _ = service.waiting().await;
         }
         connection_context.cancel();
-    }
-
-    /// Authenticates the peer. Runs before any MCP message is read.
-    async fn handshake(
-        &self,
-        reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
-        write: &mut tokio::net::tcp::OwnedWriteHalf,
-    ) -> Result<(AuthenticatedPrincipal, AeadKey), &'static str> {
-        let line = read_line_limited(reader)
-            .await
-            .map_err(|_| "malformed handshake")?;
-        let mut parts = line.split(' ');
-        let (Some(HANDSHAKE_PREFIX), Some(token), Some(public_key), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return Err("malformed handshake");
-        };
-        let principal = self
-            .settings
-            .tokens
-            .authenticate(token.as_bytes())
-            .ok_or("unauthorized")?;
-        let public_key = from_hex(public_key).ok_or("malformed handshake")?;
-        // Encapsulation only uses the peer's public key; this provider's own key is unused.
-        let kem = MlKem768Provider::generate().map_err(|_| "server error")?;
-        let (ciphertext, shared) = kem
-            .encapsulate(&public_key)
-            .map_err(|_| "invalid ML-KEM-768 public key")?;
-        let session = AeadKey::try_from_slice(&shared).map_err(|_| "server error")?;
-        write
-            .write_all(format!("OK {}\n", to_hex(&ciphertext)).as_bytes())
-            .await
-            .map_err(|_| "io error")?;
-        Ok((principal, session))
     }
 }
 
@@ -591,12 +668,8 @@ impl ServerHandler for OmniServer {
 /// Client-side failures.
 #[derive(Debug)]
 pub enum ClientError {
-    /// Socket error.
-    Io(io::Error),
-    /// The server refused the bearer token at the transport edge.
-    Unauthorized,
-    /// The handshake was malformed or refused for another reason.
-    Handshake(String),
+    /// Socket or TLS failure, including a certificate or key-exchange mismatch.
+    Tls(String),
     /// The server answered with a JSON-RPC error.
     Mcp(ErrorData),
     /// Another rmcp failure (transport closed, initialization, ...).
@@ -610,9 +683,7 @@ pub enum ClientError {
 impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Io(error) => write!(f, "io: {error}"),
-            Self::Unauthorized => f.write_str("unauthorized"),
-            Self::Handshake(reason) => write!(f, "handshake failed: {reason}"),
+            Self::Tls(error) => write!(f, "tls: {error}"),
             Self::Mcp(error) => write!(f, "mcp error {}: {}", error.code.0, error.message),
             Self::Service(reason) => write!(f, "service error: {reason}"),
             Self::ToolFailed(reason) => write!(f, "tool failed: {reason}"),
@@ -632,36 +703,46 @@ pub struct DemoClient {
 }
 
 impl DemoClient {
-    /// Connects, authenticates with `token`, and initializes the MCP session.
+    /// Connects with `credential`, checks the pinned server certificate, and initializes MCP.
     ///
-    /// `subject` is what the client was told its token maps to; it only selects the
-    /// associated data used to open results.
+    /// The subject used to open sealed results is the subject in `credential`.
+    /// [`Self::expect_subject`] replaces that local name and will fail to open
+    /// results the server sealed for the certificate subject.
     pub async fn connect(
         addr: SocketAddr,
-        token: &str,
-        subject: &str,
+        credential: &ClientCredential,
+        server_certificate: &[u8],
     ) -> Result<Self, ClientError> {
-        let stream = TcpStream::connect(addr).await.map_err(ClientError::Io)?;
-        let (read, mut write) = stream.into_split();
-        let mut reader = BufReader::new(read);
-        let kem = MlKem768Provider::generate().map_err(ClientError::Crypto)?;
-        let hello = format!("{HANDSHAKE_PREFIX} {token} {}\n", to_hex(&kem.public_key()));
-        write
-            .write_all(hello.as_bytes())
+        let tcp = TcpStream::connect(addr)
             .await
-            .map_err(ClientError::Io)?;
-        let reply = read_line_limited(&mut reader)
+            .map_err(|error| ClientError::Tls(error.to_string()))?;
+        let expected = CertificateDer::from(server_certificate.to_vec());
+        let client_cert = CertificateDer::from(credential.certificate.clone());
+        let client_key =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(credential.private_key.clone()));
+        let config = tls::client_config(expected, vec![client_cert], client_key)
+            .map_err(|error| ClientError::Tls(error.to_string()))?;
+        let name =
+            ServerName::try_from(TLS_HOST).map_err(|error| ClientError::Tls(error.to_string()))?;
+        let mut tls = TlsConnector::from(Arc::new(config))
+            .connect(name, tcp)
             .await
-            .map_err(|error| ClientError::Handshake(error.to_string()))?;
-        let ciphertext = match reply.split_once(' ') {
-            Some(("OK", hex)) => {
-                from_hex(hex).ok_or_else(|| ClientError::Handshake("bad ciphertext".into()))?
-            }
-            Some(("ERR", "unauthorized")) => return Err(ClientError::Unauthorized),
-            _ => return Err(ClientError::Handshake(reply)),
-        };
-        let shared = kem.decapsulate(&ciphertext).map_err(ClientError::Crypto)?;
-        let session = AeadKey::try_from_slice(&shared).map_err(ClientError::Crypto)?;
+            .map_err(|error| ClientError::Tls(error.to_string()))?;
+        tls::require_hybrid(tls.get_ref().1)
+            .map_err(|error| ClientError::Tls(error.to_string()))?;
+        let mut ack = [0u8; 1];
+        tls.read_exact(&mut ack)
+            .await
+            .map_err(|error| ClientError::Tls(error.to_string()))?;
+        if ack[0] != CLIENT_AUTH_ACK {
+            return Err(ClientError::Tls(
+                "server did not confirm client authentication".into(),
+            ));
+        }
+        let session = tls::export_session_key(tls.get_ref().1, EXPORTER_LABEL, Some(b"v1"))
+            .map_err(|error| ClientError::Tls(error.to_string()))?;
+        let (read, write) = tokio::io::split(tls);
+        let reader = BufReader::new(read);
         let service = ()
             .serve((reader, write))
             .await
@@ -670,8 +751,14 @@ impl DemoClient {
             service,
             session,
             replay: ReplayGuard::new(1024),
-            subject: subject.to_owned(),
+            subject: credential.subject.clone(),
         })
+    }
+
+    /// Opens later results as `subject` instead of the certificate subject.
+    pub fn expect_subject(mut self, subject: impl Into<String>) -> Self {
+        self.subject = subject.into();
+        self
     }
 
     /// Lists tool names.

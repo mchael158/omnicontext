@@ -13,7 +13,7 @@ use std::time::Duration;
 use omnicontext::crypto::{
     kem_provider, signature_provider, AeadKey, KemAlgorithm, ReplayGuard, SignatureAlgorithm,
 };
-use omnicontext::mcp::{self, AuthenticatedPrincipal, ToolLimits};
+use omnicontext::mcp::{self, CredentialStore, ToolLimits};
 use omnicontext::{
     BoundedEventSink, BudgetLimits, Context, ContextError, ContextEvent, EventKind, EventSink,
     Resource,
@@ -122,9 +122,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // 5. One tool invocation. The principal stands in for what the transport layer
-    //    authenticated; it is never built from tool arguments.
-    let principal = AuthenticatedPrincipal::new("alice", ["tools.echo".to_owned()]);
+    // 5. One tool invocation. The principal comes from a credential check.
+    let mut credentials = CredentialStore::new();
+    credentials.insert("demo-alice-token", "alice", ["tools.echo"])?;
+    let principal = credentials.authenticate(b"demo-alice-token")?;
     mcp::require_scope(&principal, "tools.echo")?;
     let limits = ToolLimits {
         timeout: Duration::from_secs(1),
