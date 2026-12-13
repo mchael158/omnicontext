@@ -92,14 +92,33 @@
 //!
 //! # Tool handlers
 //!
-//! [`mcp`] applies one scope to a single tool invocation: authenticate the peer
-//! in the host, then [`mcp::require_scope`], then [`mcp::run_tool`]. The module
-//! does not implement a wire protocol and does not authenticate a client. A
-//! context error observed after the handler returns replaces the handler result.
+//! [`mcp`] applies one scope to a single tool invocation. [`mcp::CredentialStore`]
+//! or [`mcp::TransportAuth`] is the only way to obtain a principal; a subject
+//! string is not a credential. Call [`mcp::require_scope`], then [`mcp::run_tool`].
+//! The module does not implement a wire protocol. A context error observed after
+//! the handler returns replaces the handler result.
+//!
+//! # Transport
+//!
+//! The `rustls` feature adds the `tls` module. Configurations are TLS 1.3 only
+//! and offer a single key-exchange group, `X25519MLKEM768`, from aws-lc-rs.
+//! [`tls::server_config`] requires a client certificate that chains to the
+//! caller-supplied roots. [`tls::client_config`] accepts one server certificate,
+//! compared byte for byte; it does not check that certificate's name, expiry,
+//! chain, or revocation. Handshake signatures are still verified.
+//! [`tls::require_hybrid`] checks the negotiated group.
+//! [`tls::authenticate_peer`] passes the peer end-entity certificate to
+//! [`mcp::TransportAuth`]. [`tls::export_session_key`] derives a 32-byte
+//! [`crypto::AeadKey`] with the TLS exporter (RFC 5705 / RFC 8446 §7.5) and
+//! zeroes the exported buffer. The same label and context yield the same key
+//! on both peers. The module does not send an application confirmation: in
+//! TLS 1.3 the client finishes before the server has verified the client
+//! certificate. It has no async runtime and re-exports the `rustls` crate it
+//! was built against.
 //!
 //! # Status
 //!
-//! Version 0.1.0 has not had an independent cryptographic review. Do not treat
+//! Version 0.1.2 has not had an independent cryptographic review. Do not treat
 //! it as the only security boundary of a deployed system. Threat-model notes
 //! live in `ARCHITECTURE.md`.
 
@@ -113,6 +132,9 @@ mod wait;
 
 pub mod crypto;
 pub mod mcp;
+#[cfg(feature = "rustls")]
+#[cfg_attr(docsrs, doc(cfg(feature = "rustls")))]
+pub mod tls;
 
 pub(crate) use budget::Budget;
 pub use budget::{BudgetLimits, Resource};
