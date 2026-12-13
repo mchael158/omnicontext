@@ -15,9 +15,15 @@ pub enum CryptoError {
     /// Envelope encoding is malformed or unsupported.
     #[error("invalid or unsupported envelope")]
     InvalidEnvelope,
+    /// Associated data was empty. Every seal and open must bind the ciphertext to a context.
+    #[error("associated data must be non-empty")]
+    EmptyAssociatedData,
     /// The nonce has already been accepted by this replay guard.
     #[error("replayed envelope")]
     Replay,
+    /// The replay store cannot accept another nonce. Rotate the session.
+    #[error("replay store is full")]
+    ReplayCapacity,
     /// Key or ciphertext material has the wrong length or encoding.
     #[error("invalid key material: {0}")]
     InvalidKey(&'static str),

@@ -1,7 +1,10 @@
 //! AES-256-GCM envelopes and an in-memory replay guard.
 //!
 //! The wire layout is `version || nonce || ciphertext`, with version `1` and a
-//! 12-byte nonce. The ciphertext includes the 16-byte GCM tag.
+//! 12-byte nonce. The ciphertext includes the 16-byte GCM tag. Every seal and
+//! open authenticates the caller-supplied associated data under the domain
+//! string `omnicontext-aead-v1`, so a ciphertext cannot be moved to another
+//! protocol that happens to use the same key.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -16,6 +19,29 @@ use super::{CryptoError, Result};
 
 const VERSION: u8 = 1;
 const NONCE_LEN: usize = 12;
+const DOMAIN: &[u8] = b"omnicontext-aead-v1\0";
+
+fn bound_associated_data(associated_data: &[u8]) -> Result<Vec<u8>> {
+    if associated_data.is_empty() {
+        return Err(CryptoError::EmptyAssociatedData);
+    }
+    let mut bound = Vec::with_capacity(DOMAIN.len() + associated_data.len());
+    bound.extend_from_slice(DOMAIN);
+    bound.extend_from_slice(associated_data);
+    Ok(bound)
+}
+
+/// Persistent or in-memory record of nonces already accepted for one session key.
+///
+/// [`ReplayGuard`] is the process-local implementation. A store that must survive
+/// restart implements this trait and fails closed when it cannot remember a nonce.
+pub trait NonceStore: Send + Sync {
+    /// Records `nonce` after the ciphertext has authenticated.
+    ///
+    /// Returns [`CryptoError::Replay`] when the nonce was already accepted and
+    /// [`CryptoError::ReplayCapacity`] when the store cannot retain another one.
+    fn check_and_record(&self, nonce: &[u8; NONCE_LEN]) -> Result<()>;
+}
 
 /// A 256-bit AES-256-GCM session key.
 ///
@@ -57,8 +83,11 @@ impl AeadKey {
         Ok(Self(bytes))
     }
 
-    /// Encrypts a payload and authenticates caller-provided associated data.
+    /// Encrypts a payload and authenticates non-empty associated data.
+    ///
+    /// The associated data is bound to this crate's domain string before it reaches AES-GCM.
     pub fn seal(&self, plaintext: &[u8], associated_data: &[u8]) -> Result<EncryptedEnvelope> {
+        let aad = bound_associated_data(associated_data)?;
         let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&self.0));
         let mut nonce_bytes = [0u8; NONCE_LEN];
         getrandom::getrandom(&mut nonce_bytes).map_err(|_| CryptoError::Randomness)?;
@@ -67,7 +96,7 @@ impl AeadKey {
                 Nonce::from_slice(&nonce_bytes),
                 Payload {
                     msg: plaintext,
-                    aad: associated_data,
+                    aad: &aad,
                 },
             )
             .map_err(|_| CryptoError::Authentication)?;
@@ -77,18 +106,23 @@ impl AeadKey {
         })
     }
 
-    /// Authenticates and decrypts an envelope using the same associated data.
+    /// Authenticates and decrypts an envelope. Does not record the nonce.
     ///
-    /// This does not record the nonce. Use [`Self::open_once`] when the session
-    /// must reject replays.
-    pub fn open(&self, envelope: &EncryptedEnvelope, associated_data: &[u8]) -> Result<Vec<u8>> {
+    /// Session receivers use [`Self::open_once`]. This method is for a caller that
+    /// records the nonce in its own [`NonceStore`] after a successful open.
+    pub fn open_without_replay(
+        &self,
+        envelope: &EncryptedEnvelope,
+        associated_data: &[u8],
+    ) -> Result<Vec<u8>> {
+        let aad = bound_associated_data(associated_data)?;
         let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&self.0));
         cipher
             .decrypt(
                 Nonce::from_slice(&envelope.nonce),
                 Payload {
                     msg: &envelope.ciphertext,
-                    aad: associated_data,
+                    aad: &aad,
                 },
             )
             .map_err(|_| CryptoError::Authentication)
@@ -102,10 +136,10 @@ impl AeadKey {
         &self,
         envelope: &EncryptedEnvelope,
         associated_data: &[u8],
-        guard: &ReplayGuard,
+        guard: &impl NonceStore,
     ) -> Result<Vec<u8>> {
-        let plaintext = self.open(envelope, associated_data)?;
-        guard.check_and_record(envelope.nonce)?;
+        let plaintext = self.open_without_replay(envelope, associated_data)?;
+        guard.check_and_record(envelope.nonce())?;
         Ok(plaintext)
     }
 }
@@ -159,31 +193,39 @@ pub struct ReplayGuard {
 }
 
 impl ReplayGuard {
-    /// Creates a replay guard with a maximum number of remembered nonces.
+    /// Creates a replay guard that remembers at most `capacity` nonces.
     ///
-    /// A capacity of zero is raised to one so the guard can remember a nonce.
+    /// `capacity` must be greater than zero. This guard lives in process memory.
+    /// It is not a shared replay database. When it is full, recording fails and
+    /// older nonces stay recorded.
     pub fn new(capacity: usize) -> Self {
+        assert!(
+            capacity > 0,
+            "replay guard capacity must be greater than zero"
+        );
         Self {
             seen: Mutex::new(HashSet::new()),
-            capacity: capacity.max(1),
+            capacity,
         }
     }
 
     /// Records a nonce, rejecting duplicates and failing closed when full.
     pub fn check_and_record(&self, nonce: [u8; NONCE_LEN]) -> Result<()> {
+        NonceStore::check_and_record(self, &nonce)
+    }
+
+    fn record(&self, nonce: &[u8; NONCE_LEN]) -> Result<()> {
         let mut seen = self
             .seen
             .lock()
             .map_err(|_| CryptoError::Provider("replay guard lock poisoned".into()))?;
-        if seen.contains(&nonce) {
+        if seen.contains(nonce) {
             return Err(CryptoError::Replay);
         }
         if seen.len() >= self.capacity {
-            return Err(CryptoError::Provider(
-                "replay guard capacity reached; rotate session".into(),
-            ));
+            return Err(CryptoError::ReplayCapacity);
         }
-        seen.insert(nonce);
+        seen.insert(*nonce);
         Ok(())
     }
 
@@ -194,5 +236,11 @@ impl ReplayGuard {
             .map_err(|_| CryptoError::Provider("replay guard lock poisoned".into()))?
             .clear();
         Ok(())
+    }
+}
+
+impl NonceStore for ReplayGuard {
+    fn check_and_record(&self, nonce: &[u8; NONCE_LEN]) -> Result<()> {
+        self.record(nonce)
     }
 }

@@ -15,7 +15,7 @@ mod envelope;
 mod error;
 mod pq;
 
-pub use envelope::{AeadKey, EncryptedEnvelope, ReplayGuard};
+pub use envelope::{AeadKey, EncryptedEnvelope, NonceStore, ReplayGuard};
 pub use error::{CryptoError, Result};
 pub use pq::{
     kem_provider, provider_required, signature_provider, KemAlgorithm, PqKeyEncapsulation,
@@ -39,11 +39,15 @@ mod tests {
         let decoded =
             EncryptedEnvelope::from_bytes(&envelope.to_bytes()).expect("encoding should decode");
         assert_eq!(
-            key.open(&decoded, b"session-1")
+            key.open_without_replay(&decoded, b"session-1")
                 .expect("decryption should work"),
             b"secret"
         );
-        assert!(key.open(&decoded, b"session-2").is_err());
+        assert!(key.open_without_replay(&decoded, b"session-2").is_err());
+        assert!(matches!(
+            key.seal(b"secret", b""),
+            Err(CryptoError::EmptyAssociatedData)
+        ));
     }
 
     #[test]
@@ -55,7 +59,7 @@ mod tests {
         bytes[last] ^= 0xff;
         let decoded = EncryptedEnvelope::from_bytes(&bytes).expect("structure still valid");
         assert!(matches!(
-            key.open(&decoded, b"session-1"),
+            key.open_without_replay(&decoded, b"session-1"),
             Err(CryptoError::Authentication)
         ));
     }
@@ -67,7 +71,7 @@ mod tests {
         guard.check_and_record([2u8; 12]).expect("second");
         assert!(matches!(
             guard.check_and_record([3u8; 12]),
-            Err(CryptoError::Provider(_))
+            Err(CryptoError::ReplayCapacity)
         ));
         // The oldest nonce was not evicted to make room.
         assert!(matches!(
