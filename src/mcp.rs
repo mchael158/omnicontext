@@ -1,9 +1,9 @@
 //! Helpers for applying OmniContext policies to MCP tool handlers.
 //!
-//! This module does not implement the MCP wire protocol and does not authenticate a
-//! remote peer. Integrate these helpers inside handlers built with the official
-//! `rmcp` SDK (see `examples/mcp_server`). Bind [`AuthenticatedPrincipal`] only after
-//! the transport layer verified the peer's credentials, never from tool arguments.
+//! This module does not implement the MCP wire protocol. A principal exists only
+//! after [`CredentialStore::authenticate`] or [`TransportAuth::authenticate`]
+//! accepts a credential. There is no constructor that takes a subject string, so
+//! tool JSON cannot be turned into an identity inside this crate.
 //!
 //! Order of checks for one call: the host authenticates the transport, then
 //! [`require_scope`], then [`run_tool`]. `run_tool` checks the parent, opens a
@@ -12,9 +12,14 @@
 
 use std::{future::Future, time::Duration};
 
+use subtle::ConstantTimeEq;
+
 use crate::{BudgetLimits, Context, ContextError, Result};
 
-/// Identity established by an application authentication layer, never from tool arguments.
+/// Identity produced by a successful credential check.
+///
+/// Construct it with [`CredentialStore`] or [`TransportAuth`]. Handlers receive
+/// it from [`ToolContext`] and cannot mint another one.
 #[derive(Debug, Clone)]
 pub struct AuthenticatedPrincipal {
     subject: String,
@@ -22,16 +27,14 @@ pub struct AuthenticatedPrincipal {
 }
 
 impl AuthenticatedPrincipal {
-    /// Creates a principal. The caller is responsible for prior authentication.
-    ///
-    /// Call this only from the code that verified the transport credentials (a
-    /// bearer token, mTLS certificate, OAuth introspection, ...). Never build a
-    /// principal from tool JSON arguments or from baggage.
-    pub fn new(subject: impl Into<String>, scopes: impl IntoIterator<Item = String>) -> Self {
-        Self {
-            subject: subject.into(),
-            scopes: scopes.into_iter().collect(),
+    fn from_verified(
+        subject: String,
+        scopes: Vec<String>,
+    ) -> std::result::Result<Self, AuthenticationError> {
+        if subject.is_empty() {
+            return Err(AuthenticationError::EmptySubject);
         }
+        Ok(Self { subject, scopes })
     }
 
     /// Returns the authenticated subject identifier.
@@ -171,6 +174,133 @@ pub enum ToolError<E> {
     Handler(E),
 }
 
+/// Why a credential did not become a principal.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AuthenticationError {
+    /// The presented credential was empty, so the verifier was not called.
+    #[error("credential is empty")]
+    EmptyCredential,
+    /// A verifier returned a principal with an empty subject.
+    #[error("authenticated subject is empty")]
+    EmptySubject,
+    /// No stored credential matched.
+    #[error("credential was rejected")]
+    Rejected,
+}
+
+/// Bearer tokens checked before a principal is issued.
+///
+/// Tokens are compared across the whole store without returning on the first
+/// match. The subject stored next to a token is not itself a credential:
+/// presenting the subject string does not authenticate.
+#[derive(Debug, Default)]
+pub struct CredentialStore {
+    records: Vec<CredentialRecord>,
+}
+
+#[derive(Debug)]
+struct CredentialRecord {
+    token: Vec<u8>,
+    subject: String,
+    scopes: Vec<String>,
+}
+
+impl CredentialStore {
+    /// Creates an empty store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers `token` for `subject` and `scopes`.
+    ///
+    /// Rejects an empty token or an empty subject.
+    pub fn insert(
+        &mut self,
+        token: impl AsRef<[u8]>,
+        subject: impl Into<String>,
+        scopes: impl IntoIterator<Item = impl Into<String>>,
+    ) -> std::result::Result<(), AuthenticationError> {
+        let token = token.as_ref();
+        if token.is_empty() {
+            return Err(AuthenticationError::EmptyCredential);
+        }
+        let subject = subject.into();
+        if subject.is_empty() {
+            return Err(AuthenticationError::EmptySubject);
+        }
+        self.records.push(CredentialRecord {
+            token: token.to_vec(),
+            subject,
+            scopes: scopes.into_iter().map(Into::into).collect(),
+        });
+        Ok(())
+    }
+
+    /// Issues a principal when `presented` matches a registered token.
+    pub fn authenticate(
+        &self,
+        presented: &[u8],
+    ) -> std::result::Result<AuthenticatedPrincipal, AuthenticationError> {
+        if presented.is_empty() {
+            return Err(AuthenticationError::EmptyCredential);
+        }
+        let mut matched = None;
+        for (index, record) in self.records.iter().enumerate() {
+            if tokens_equal(&record.token, presented) && matched.is_none() {
+                matched = Some(index);
+            }
+        }
+        let record = matched
+            .map(|index| &self.records[index])
+            .ok_or(AuthenticationError::Rejected)?;
+        AuthenticatedPrincipal::from_verified(record.subject.clone(), record.scopes.clone())
+    }
+}
+
+/// Host verifier for a credential that is not a shared bearer token.
+///
+/// The closure must check `credential` (a certificate binding, an introspection
+/// result, a pre-verified peer id). It returns the subject and scopes to issue.
+/// An empty credential never reaches the closure. Returning a subject without
+/// looking at `credential` accepts every non-empty input.
+pub struct TransportAuth<F> {
+    verify: F,
+}
+
+impl<F> TransportAuth<F>
+where
+    F: Fn(&[u8]) -> std::result::Result<(String, Vec<String>), AuthenticationError>,
+{
+    /// Wraps the host verifier.
+    pub fn new(verify: F) -> Self {
+        Self { verify }
+    }
+
+    /// Issues a principal when the host verifier accepts `credential`.
+    pub fn authenticate(
+        &self,
+        credential: &[u8],
+    ) -> std::result::Result<AuthenticatedPrincipal, AuthenticationError> {
+        if credential.is_empty() {
+            return Err(AuthenticationError::EmptyCredential);
+        }
+        let (subject, scopes) = (self.verify)(credential)?;
+        AuthenticatedPrincipal::from_verified(subject, scopes)
+    }
+}
+
+fn tokens_equal(stored: &[u8], presented: &[u8]) -> bool {
+    if stored.len() != presented.len() {
+        let mut acc = 0u8;
+        for byte in stored {
+            acc |= byte;
+        }
+        let _ = acc;
+        return false;
+    }
+    stored.ct_eq(presented).into()
+}
+
 /// Authorization failure raised when a principal lacks a required scope.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("principal is missing required scope: {scope}")]
@@ -206,7 +336,7 @@ mod tests {
 
     #[test]
     fn require_scope_reports_the_missing_scope() {
-        let principal = AuthenticatedPrincipal::new("user", ["tools.read".to_owned()]);
+        let principal = issued("user", &["tools.read"]);
         assert!(require_scope(&principal, "tools.read").is_ok());
         let error = require_scope(&principal, "tools.write").expect_err("missing scope");
         assert_eq!(error.scope(), "tools.write");
@@ -215,7 +345,7 @@ mod tests {
     #[test]
     fn run_tool_rejects_a_budget_that_cannot_cover_the_invocation() {
         let root = Context::builder().build();
-        let principal = AuthenticatedPrincipal::new("user", ["tools.read".to_owned()]);
+        let principal = issued("user", &["tools.read"]);
         let limits = ToolLimits {
             operations: 0,
             ..ToolLimits::default()
@@ -231,7 +361,70 @@ mod tests {
     }
 
     fn principal() -> AuthenticatedPrincipal {
-        AuthenticatedPrincipal::new("user", ["tools.read".to_owned()])
+        issued("user", &["tools.read"])
+    }
+
+    fn issued(subject: &str, scopes: &[&str]) -> AuthenticatedPrincipal {
+        let mut store = CredentialStore::new();
+        store
+            .insert(b"test-credential", subject, scopes.iter().copied())
+            .expect("credential");
+        store
+            .authenticate(b"test-credential")
+            .expect("authenticate")
+    }
+
+    #[test]
+    fn subject_string_is_not_a_credential() {
+        let mut store = CredentialStore::new();
+        store
+            .insert(b"secret-token", "alice", ["tools.read"])
+            .expect("insert");
+        assert!(matches!(
+            store.authenticate(b"alice"),
+            Err(AuthenticationError::Rejected)
+        ));
+        assert!(matches!(
+            store.authenticate(b""),
+            Err(AuthenticationError::EmptyCredential)
+        ));
+        assert_eq!(
+            store
+                .authenticate(b"secret-token")
+                .expect("token")
+                .subject(),
+            "alice"
+        );
+        assert!(store
+            .insert("", "alice", std::iter::empty::<&str>())
+            .is_err());
+        assert!(store
+            .insert("token", "", std::iter::empty::<&str>())
+            .is_err());
+    }
+
+    #[test]
+    fn transport_auth_does_not_call_the_verifier_for_an_empty_credential() {
+        let auth = TransportAuth::new(|_| {
+            panic!("verifier must not see an empty credential");
+        });
+        assert!(matches!(
+            auth.authenticate(b""),
+            Err(AuthenticationError::EmptyCredential)
+        ));
+        let auth = TransportAuth::new(|credential| {
+            assert_eq!(credential, b"peer-cert");
+            Ok(("alice".to_owned(), vec!["tools.read".to_owned()]))
+        });
+        assert_eq!(
+            auth.authenticate(b"peer-cert").expect("peer").subject(),
+            "alice"
+        );
+        let auth = TransportAuth::new(|_| Ok((String::new(), Vec::new())));
+        assert!(matches!(
+            auth.authenticate(b"peer-cert"),
+            Err(AuthenticationError::EmptySubject)
+        ));
     }
 
     #[test]
@@ -346,7 +539,7 @@ mod tests {
                 bytes: Some(1024),
             })
             .build();
-        let principal = AuthenticatedPrincipal::new("user", ["tools.read".to_owned()]);
+        let principal = issued("user", &["tools.read"]);
         let value = pollster::block_on(run_tool(
             &root,
             principal,
